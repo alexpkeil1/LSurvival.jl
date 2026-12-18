@@ -165,11 +165,16 @@ import StatsBase.cov
         contrasts = Dict(:x => CategoricalTerm),
     )
     ftcox = coxph(@formula(Surv(time, status) ~ x), dat1)
+    ftcox2 = coxph_old(@formula(Surv(time, status) ~ x), dat1)
     # note this test can fail at some seed values
     
     handcov = cov(bootstrap(MersenneTwister(1234), ftcox, 10))
+    handcov2 = cov(bootstrap(MersenneTwister(1234), ftcox2, 10))
     vcovcov = vcov(ftcox, type = "bootstrap", seed = MersenneTwister(1234), iter = 10)
+    vcovcov2 = vcov(ftcox2, type = "bootstrap", seed = MersenneTwister(1234), iter = 10)
     @test all(handcov .== vcovcov)
+    @test all(handcov2 .== vcovcov2)
+    @test all(handcov .== handcov2)
     # test, jackknife, bootstrap variance
     S = vcov(ft, type = "jackknife")
     @test all(isfinite.(S))
@@ -374,21 +379,29 @@ import StatsBase.cov
     end
 
     function jfun2(int, outt, d, X, wt, i)
-        i == 1 && println("Stable method")
+        i == 1 && println("Stable, current method (v1.8+)")
         fit(PHModel, X, int, outt, d, wts = wt, ties = "breslow", eps = 1e-10)
+    end
+
+    function jfun3(int, outt, d, X, wt, i)
+        i == 1 && println("Stable, deprecated method (<v1.8)")
+        fit_old(PHModel, X, int, outt, d, wts = wt, ties = "breslow", eps = 1e-10);
     end
 
     println("Compilation times")
     tj = @time jfun(int, outt, d, X, wt, 1)
     tj2 = @time jfun2(int, outt, d, X, wt, 1)
+    tj3 = @time jfun3(int, outt, d, X, wt, 1)
 
     println("Compiled times")
     tj = @time jfun(int, outt, d, X, wt, 1)
     tj2 = @time jfun2(int, outt, d, X, wt, 1)
+    tj3 = @time jfun3(int, outt, d, X, wt, 1)
 
     println("10x Compiled times")
     tj = @time [jfun(int, outt, d, X, wt, i) for i = 1:10]
     tj2 = @time [jfun2(int, outt, d, X, wt, i) for i = 1:10]
+    tj3 = @time [jfun3(int, outt, d, X, wt, i) for i = 1:10]
     #
     res = fit(
         PHModel,
@@ -403,16 +416,29 @@ import StatsBase.cov
         keepy = true,
     )
     res2 = coxph(X, int, outt, d, wts = wt, ties = "breslow", eps = 1e-10)
+    res3 = coxph_old(X, int, outt, d, wts = wt, ties = "breslow", eps = 1e-10)
+    coef(res2) .- coef(res3)
+    vcov(res2) .- vcov(res3)
+    res2.P._grad .< res3.P._grad
+    @test all(isapprox.(coef(res2), coef(res3))) # these won't be exactly equal
 
     resnobh =
         coxph(X, int, outt, d, wts = wt, ties = "breslow", eps = 1e-10, getbasehaz = false)
     @test all(isapprox.(resnobh.bh[end, :], zeros(6)))
 
+    resnobh2 =
+        coxph_old(X, int, outt, d, wts = wt, ties = "breslow", eps = 1e-10, getbasehaz = false)
+    @test all(isapprox.(resnobh2.bh[end, :], zeros(6)))
 
+
+    rfromc = risk_from_coxphmodels([res, res2])
+    println(rfromc)
+    
     rfromc = risk_from_coxphmodels([res, res2])
     println(rfromc)
 
     @test isapprox(logpartiallikelihood(res), logpartiallikelihood(res2))
+    @test isapprox(logpartiallikelihood(res), logpartiallikelihood(res3))
     @test isapprox(bic(res), bic(res2))
 
 
@@ -486,33 +512,57 @@ import StatsBase.cov
         convTol = 1e-9,
         tol = 1e-9,
     )
+    ft2 = coxph_old(
+        @formula(Surv(entertime, exittime, death) ~ x + z1 + z2 + z1 * x),
+        tab,
+        contrasts = Dict(:z1 => CategoricalTerm),
+        maxIter = 100,
+        convTol = 1e-9,
+        tol = 1e-9,
+    )
     # test: does calculating robust error show up in output?
     println("Robust SE")
     stderror(ft, type = "robust")
     println(ft)
+    LSurvival.robust_vcov_old(ft2)
+    println(ft2)
 
     for stat in [aic aicc bic nulldeviance deviance]
         @test stat(ft) > 0
+        @test stat(ft2) > 0
     end
     for stat in [logpartiallikelihood nulllogpartiallikelihood]
         @test stat(ft) < 0.0
+        @test stat(ft2) < 0.0
     end
 
     @test all(isapprox.(fitted(ft), log.(ft.P._r)))
+    @test all(isapprox.(fitted(ft2), log.(ft2.P._r)))
     @test size(modelmatrix(ft), 2) == 4
     @test isapprox(nulllogpartiallikelihood(ft), ft.P._LL[1])
-    @test isapprox(nulllogpartiallikelihood(ft), ft.P._LL[1])
+    @test isapprox(nulllogpartiallikelihood(ft2), ft2.P._LL[1])
     @test typeof(model_response(ft)) <: LSurvivalResp
+    @test typeof(model_response(ft2)) <: LSurvivalResp
     @test maximum(abs.(score(ft))) < 0.00000001
+    @test maximum(abs.(score(ft2))) < 0.00000001
     @test weights(ft) == ft.R.wts
+    @test weights(ft2) == ft2.R.wts
 
     println("Proper printing for non-fitted models")
     ft.fit = false
     print(ft)
 
+    ft2.fit = false
+    print(ft2)
+
 
     println("Using contrasts statements: expected printout")
     (coxph(
+        @formula(Surv(entertime, exittime, death) ~ x + z1 + z2 + z1 * x),
+        tab,
+        contrasts = Dict(:z1 => CategoricalTerm),
+    ))
+    (coxph_old(
         @formula(Surv(entertime, exittime, death) ~ x + z1 + z2 + z1 * x),
         tab,
         contrasts = Dict(:z1 => CategoricalTerm),
@@ -523,8 +573,18 @@ import StatsBase.cov
         tab,
         contrasts = Dict(:z1 => CategoricalTerm),
     ))
+    (coxph_old(
+        @formula(Surv(exittime, death) ~ x + z1 + z2 + z1 * x),
+        tab,
+        contrasts = Dict(:z1 => CategoricalTerm),
+    ))
     # without censoring
     (coxph(
+        @formula(Surv(exittime) ~ x + z1 + z2 + z1 * x),
+        tab,
+        contrasts = Dict(:z1 => CategoricalTerm),
+    ))
+    (coxph_old(
         @formula(Surv(exittime) ~ x + z1 + z2 + z1 * x),
         tab,
         contrasts = Dict(:z1 => CategoricalTerm),
@@ -564,6 +624,10 @@ import StatsBase.cov
         LSurvival._fit!(M, start = [0.0, 0.0, 0.0])
     catch e
     end
+    try
+        LSurvival._fit_old!(M, start = [0.0, 0.0, 0.0])
+    catch e
+    end
 
     R = LSurvivalResp(int, outt, d)
     R = LSurvivalResp(outt, d) # set all to zero
@@ -591,6 +655,7 @@ import StatsBase.cov
 
     X, t, d, _ = LSurvival.dgm_phmodel(MersenneTwister(1212), 1000; λ=1.25,β=[1.0, -0.5])
     coxph(@formula(Surv(t0,t,d)~x+z), (t=t,t0=t.*0,d=d,x=X[:,1],z=X[:,2]))
+    coxph_old(@formula(Surv(t0,t,d)~x+z), (t=t,t0=t.*0,d=d,x=X[:,1],z=X[:,2]))
 
 
     z, x, t, d, event, wt = LSurvival.dgm_comprisk(MersenneTwister(1212), 1000)
@@ -1190,7 +1255,8 @@ import StatsBase.cov
     #TEST: does RL get created appropriately and permanently?
     @test isnothing(m.RL)
     r = residuals(m, type = "dfbeta")
-    @test !isnothing(m.RL)
+    #@test !isnothing(m.RL)
+    # no longer true in 1.8+
 
     r2 = residuals(m2, type = "dfbeta")
     # Test: robust variance is different
@@ -1240,7 +1306,7 @@ import StatsBase.cov
 
     #TEST: does robust variance get created correctly in person period data when including id argument?
     # note this can be off at the 15th decimal place
-    @test stderror(ft2, type = "robust") == stderror(ft, type = "robust")
+    @test isapprox(stderror(ft2, type = "robust"), stderror(ft, type = "robust"))
     #TEST: does robust variance fail to get created correctly in person period data when omitting id argument?
     @test stderror(ft2, type = "robust") != stderror(ft2w, type = "robust")
 

@@ -159,10 +159,23 @@ function expected_denj(_r, wts, caseidx, risksetidx, nties, j)
     aw ./ dens # using Efron estimator
 end
 
-function resid_score(m::M) where {M<:PHModel}
+function resid_score_old(m::M) where {M<:PHModel}
     L = resid_Lmat(m)
     resids = [sum(Lmat, dims = 2)[:] for Lmat in L]
     reduce(hcat, resids)
+end
+
+function resid_score(m::PHModel)
+    maxties = maximum(m.bh[:, 3])
+    if (m.ties == "breslow") || ((maxties <= 1.0) && (m.ties == "efron"))
+        R, P = m.R, m.P
+        idx = SweepIndex(R)
+        xbar = _sweep_xbar(P.X, P._r, R.wts, R.enter, R.exit, R.eventtimes, idx)
+        return _score_resid_breslow(P.X, P._r, R.y, R.enter, R.exit, R.eventtimes,
+            m.bh[:, 1], xbar)
+    else
+        return LSurvival.resid_score_old(m)   # TODO: Speed up Efron tied-time version
+    end
 end
 
 
@@ -172,12 +185,14 @@ function resid_schoenfeld(m::M) where {M<:PHModel}
     reduce(hcat, resids)
 end
 
-function resid_dfbeta(m::M) where {M<:PHModel}
+function resid_dfbeta_old(m::M) where {M<:PHModel}
     L = resid_score(m)
     H = m.P._hess
     dfbeta = .-L * inv(H)
     return dfbeta .* m.R.wts
 end
+
+resid_dfbeta(m::PHModel) = (-resid_score(m) / m.P._hess) .* m.R.wts
 
 function resid_jackknife(m::M) where {M<:PSModel}
     jk = jackknife(m)
@@ -189,12 +204,17 @@ function resid_jackknife(m::M) where {M<:PHModel}
     permutedims(coef(m) .- jk')
 end
 
-function robust_vcov(m::M) where {M<:PHModel}
+function robust_vcov_old(m::M) where {M<:PHModel}
     dfbeta = residuals(m, type = "dfbeta")
     id = values(m.R.id)
     D = reduce(vcat, [sum(dfbeta[findall(id .== i), :], dims = 1) for i in unique(id)])
     robVar = D'D
     return robVar
+end
+
+function robust_vcov(m::PHModel)
+    D = _groupsum_rows(resid_dfbeta(m), values(m.R.id))
+    D'D
 end
 
 

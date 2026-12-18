@@ -164,6 +164,22 @@ StatsModels.drop_intercept(::Type{T}) where {T<:PHModel} = true
 # fitting functions for PHModel objects
 #####################################################################################################################
 
+
+
+function StatsBase.fit!(m::PHModel; verbose::Bool = false, maxiter::Integer = 500,
+    eps::Float64 = 1e-9, start = nothing, kwargs...)
+    if !issubset(keys(kwargs), (:maxIter, :convTol, :tol, :gtol, :keepx, :keepy, :getbasehaz))
+        throw(ArgumentError("unsupported keyword argument in: $(kwargs...)"))
+    end
+    haskey(kwargs, :maxIter) && (maxiter = kwargs[:maxIter])
+    for k in (:convTol, :tol, :gtol)
+        haskey(kwargs, k) && (eps = kwargs[k])
+    end
+    kwvec = [kw for kw in kwargs if !(kw.first in (:maxIter, :convTol, :gtol, :tol))]
+    _fit!(m; verbose = verbose, maxiter = maxiter, eps = eps, start = start, kwvec...)
+end
+
+
 function _fit!(
     m::PHModel;
     verbose::Bool = false,
@@ -173,7 +189,71 @@ function _fit!(
     keepx = true,
     keepy = true,
     bootstrap_sample = false,
-    bootstrap_rng = MersenneTwister(),
+    bootstrap_rng = Xoshiro(),
+    getbasehaz = true,
+    kwargs...,
+)
+    m = bootstrap_sample ? LSurvival.bootstrap(bootstrap_rng, m) : m
+    # copy: the package assigns `start` itself, so a user's start vector gets mutated by the NR steps
+    m.P._B = isnothing(start) ? zeros(m.P.p) : Float64.(copy(start))
+    if haskey(kwargs, :ties)
+        m.ties = kwargs[:ties]
+    end
+    length(m.P._r) == m.P.n || (m.P._r = zeros(m.P.n))
+    length(m.P._LL) >= 1 || (m.P._LL = zeros(1))
+    idx = SweepIndex(m.R)   # replaces risksetidxs/caseidxs: 2n Ints instead of Σ|R_j|
+    ws = SweepWork(m.P)
+    λ = 1.0
+    totiter = 0
+    oldQ = floatmax()
+    _update_PHParms_sweep!(m, idx, ws)
+    _llhistory = [m.P._LL[1]]
+    while totiter < maxiter
+        totiter += 1
+        converged = (totiter > 1) && (abs(1.0 - _llhistory[end] / _llhistory[end-1]) <= eps)
+        converged && break
+        Q = dot(m.P._grad, m.P._grad)
+        λ = Q > oldQ ? 0.5λ : min(2.0λ, 1.0)
+        isnan(m.P._LL[1]) && throw("Log-partial-likelihood is NaN: try different starting values")
+        if abs(m.P._LL[1]) != Inf
+            # Newton step via a solve (Cholesky when -H is PD, the usual case) instead of inv()
+            F = cholesky(Symmetric(-m.P._hess), check = false)
+            Δ = issuccess(F) ? (F \ m.P._grad) : ((-m.P._hess) \ m.P._grad)
+            m.P._B .+= λ .* Δ
+            oldQ = Q
+        else
+            throw("Log-partial-likelihood is not finite: check model inputs")
+        end
+        _update_PHParms_sweep!(m, idx, ws)
+        push!(_llhistory, m.P._LL[1])
+        verbose && println(m.P._LL[1])
+    end
+    if (totiter == maxiter) && (maxiter > 0)
+        @warn "Algorithm did not converge after $totiter iterations: check for collinearity of predictors"
+    end
+    if verbose && (maxiter == 0)
+        @warn "maxiter = 0, model coefficients set to starting values"
+    end
+    m.P._LL = _llhistory
+    m.fit = true
+    getbasehaz && basehaz_sweep!(m; idx = idx)
+    m.P.X = keepx ? m.P.X : nothing
+    m.R = keepy ? m.R : nothing
+    m
+end
+
+
+
+function _fit_old!(
+    m::PHModel;
+    verbose::Bool = false,
+    maxiter::Integer = 500,
+    eps::Float64 = 1e-9,
+    start = nothing,
+    keepx = true,
+    keepy = true,
+    bootstrap_sample = false,
+    bootstrap_rng = Xoshiro(),
     getbasehaz = true,
     kwargs...,
 )
@@ -252,7 +332,7 @@ function _fit!(
     m
 end
 
-function StatsBase.fit!(
+function fit_old!(
     m::AbstractPH;
     verbose::Bool = false,
     maxiter::Integer = 500,
@@ -283,7 +363,7 @@ if haskey(kwargs, :maxIter)
     banlist = [:maxIter, :convTol, :gtol, :tol]
     kwvec =  [kw for kw in kwargs if !any(kw.first .== banlist)]
 
-    _fit!(m, verbose = verbose, maxiter = maxiter, eps = eps, start = start; kwvec...)
+    _fit_old!(m, verbose = verbose, maxiter = maxiter, eps = eps, start = start; kwvec...)
 end
 
 
@@ -312,31 +392,15 @@ function fit(
     survcheck(R)
     P = PHParms(X)
 
-    res = M(R, P, ties)
+    m = M(R, P, ties)
 
-    return fit!(res; fitargs...)
+    return _fit!(m; fitargs...)
 end
 
 
-function modelframe(
-    f::FormulaTerm,
-    data,
-    contrasts::AbstractDict,
-    ::Type{M},
-) where {M<:Union{AbstractPH,AbstractNPSurv}}
-    # closely adapted from GLM.jl
-    Tables.istable(data) ||
-        throw(ArgumentError("expected data in a Table, got $(typeof(data))"))
-    t = Tables.columntable(data)
-    msg = StatsModels.checknamesexist(f, t)
-    msg != "" && throw(ArgumentError(msg))
-    data, _ = StatsModels.missing_omit(t, f)
-    sch = schema(f, data, contrasts)
-    f = apply_schema(f, sch, M)
-    f, modelcols(f, data)
-end
-
-
+"""
+$DOC_FIT_ABSTRACPH
+"""
 function fit(
     ::Type{M},
     f::FormulaTerm,
@@ -360,13 +424,84 @@ function fit(
 end
 
 
+function fit_old(
+    ::Type{M},
+    X::Matrix{<:Real},#{<:FP},
+    enter::Vector{<:Real},
+    exit::Vector{<:Real},
+    y::Y;
+    ties = "efron",
+    id::Vector{<:AbstractLSurvivalID} = [ID(i) for i in eachindex(y)],
+    wts::Vector{<:Real} = similar(enter, 0),
+    offset::Vector{<:Real} = similar(enter, 0),
+    fitargs...,
+) where {M<:AbstractPH,Y<:Union{Vector{<:Real},BitVector}}
+
+    # Check that X and y have the same number of observations
+    if size(X, 1) != size(y, 1)
+        throw(DimensionMismatch("number of rows in X and y must match"))
+    end
+
+    R = LSurvivalResp(enter, exit, y, wts, id)
+    survcheck(R)
+    P = PHParms(X)
+
+    res = M(R, P, ties)
+
+    return fit_old!(res; fitargs...)
+end
+
+function fit_old(
+    ::Type{M},
+    f::FormulaTerm,
+    data;
+    ties = "efron",
+    id::AbstractVector{<:AbstractLSurvivalID} = ID.(Int[]),
+    wts::AbstractVector{<:Real} = Float64[],
+    offset::AbstractVector{<:Real} = Float64[],
+    contrasts::AbstractDict{Symbol} = Dict{Symbol,Any}(),
+    fitargs...,
+) where {M<:AbstractPH}
+    f, (y, X) = modelframe(f, data, contrasts, M)
+    if length(id) == 0
+        id = [ID(i) for i in eachindex(y)]
+    end
+    R = LSurvivalResp(y, wts, id)
+    survcheck(R)
+    P = PHParms(X[:, :])
+    res = M(R, P, f, ties)
+    return fit_old!(res; fitargs...)
+end
+
+
+
+function modelframe(
+    f::FormulaTerm,
+    data,
+    contrasts::AbstractDict,
+    ::Type{M},
+) where {M<:Union{AbstractPH,AbstractNPSurv}}
+    # closely adapted from GLM.jl
+    Tables.istable(data) ||
+        throw(ArgumentError("expected data in a Table, got $(typeof(data))"))
+    t = Tables.columntable(data)
+    msg = StatsModels.checknamesexist(f, t)
+    msg != "" && throw(ArgumentError(msg))
+    data, _ = StatsModels.missing_omit(t, f)
+    sch = schema(f, data, contrasts)
+    f = apply_schema(f, sch, M)
+    f, modelcols(f, data)
+end
+
+
+
 """
 $DOC_FIT_ABSTRACPH
 """
-coxph(X, enter, exit, y, args...; kwargs...) =
-    fit(PHModel, X, enter, exit, y, args...; kwargs...)
+coxph_old(X, enter, exit, y, args...; kwargs...) =
+    fit_old(PHModel, X, enter, exit, y, args...; kwargs...)
 
-coxph(f::FormulaTerm, data; kwargs...) = fit(PHModel, f, data; kwargs...)
+coxph_old(f::FormulaTerm, data; kwargs...) = fit_old(PHModel, f, data; kwargs...)
 
 
 ##################################################################################################################### 
@@ -1067,3 +1202,336 @@ function Base.show(io::IO, m::M; maxrows = 20) where {M<:PHSurv}
 end
 
 Base.show(m::M; kwargs...) where {M<:PHSurv} = Base.show(stdout, m; kwargs...)
+
+
+
+##################################################################################################################### 
+# Test implementations
+#####################################################################################################################
+
+
+"Observation orderings for the backward sweep: 2n Ints, built once per fit."
+struct SweepIndex
+    exit_order::Vector{Int}   # observations sorted by exit time, descending
+    enter_order::Vector{Int}  # observations sorted by entry time, descending
+end
+SweepIndex(R::LSurvivalResp) =
+    SweepIndex(sortperm(R.exit, rev = true), sortperm(R.enter, rev = true))
+
+"Work buffers reused across Newton-Raphson iterations (O(n + p^2))."
+struct SweepWork
+    η::Vector{Float64}   # centered linear predictor (X .- μ')β
+    rc::Vector{Float64}  # exp(η): centered risk score, internal only
+    xi::Vector{Float64}  # centered covariate row
+    μ::Vector{Float64}   # column means of X (centering for numerical stability)
+    S1::Vector{Float64}
+    S2::Matrix{Float64}
+    C1::Vector{Float64}
+    C2::Matrix{Float64}
+    sumwx::Vector{Float64}
+end
+function SweepWork(P::PHParms)
+    n, p = size(P.X)
+    μ = vec(sum(P.X, dims = 1)) ./ n
+    SweepWork(zeros(n), zeros(n), zeros(p), μ, zeros(p), zeros(p, p), zeros(p),
+        zeros(p, p), zeros(p))
+end
+
+##########################################################################
+# Array-level kernels (function barriers; called only from the PHModel API)
+##########################################################################
+
+# S[a,b] += α x[a] x[b], upper triangle only
+@inline function rank1_upper!(S::Matrix{Float64}, α::Float64, x::Vector{Float64})
+    p = length(x)
+    @inbounds for b = 1:p
+        αxb = α * x[b]
+        @simd for a = 1:b
+            S[a, b] += αxb * x[a]
+        end
+    end
+    S
+end
+
+@inline function load_centered_row!(xi, X, i, μ)
+    @inbounds for k in eachindex(xi)
+        xi[k] = X[i, k] - μ[k]
+    end
+    xi
+end
+
+#=
+Log partial likelihood, gradient, Hessian in one backward pass over event times.
+  risk set at t:  { i : enter_i < t <= exit_i }     (kept from original)
+  cases at t:     { i : y_i > 0 && exit_i == t }    (now relies on exact match)
+=#
+function _sweep_lgh!(grad, hess, X, β, wts, enter, exit, y, eventtimes,
+    idx::SweepIndex, ws::SweepWork, efron::Bool)
+    n, p = size(X)
+    η, rc, xi, μ = ws.η, ws.rc, ws.xi, ws.μ
+    S1, S2, C1, C2, sumwx = ws.S1, ws.S2, ws.C1, ws.C2, ws.sumwx
+    # centered linear predictor: (X .- μ')β = Xβ - μ'β. The constant cancels
+    # exactly in LL, gradient and Hessian, but keeps exp() well scaled.
+    mul!(η, X, β)
+    c = dot(μ, β)
+    @inbounds for i = 1:n
+        η[i] -= c
+        rc[i] = exp(η[i])
+    end
+    fill!(grad, 0.0); fill!(hess, 0.0); fill!(S1, 0.0); fill!(S2, 0.0)
+    S0 = 0.0
+    nrisk = 0
+    LL = 0.0
+    eo, no = idx.exit_order, idx.enter_order
+    pe = 1
+    pn = 1
+    @inbounds for j = length(eventtimes):-1:1
+        t = eventtimes[j]
+        C0 = 0.0; sw = 0.0; swη = 0.0; d = 0
+        fill!(C1, 0.0); fill!(C2, 0.0); fill!(sumwx, 0.0)
+        # add everyone with exit >= t (they join the risk set going backwards in time)
+        while pe <= n && exit[eo[pe]] >= t
+            i = eo[pe]; pe += 1
+            wi = Float64(wts[i])
+            wr = wi * rc[i]
+            load_centered_row!(xi, X, i, μ)
+            S0 += wr
+            nrisk += 1
+            axpy!(wr, xi, S1)
+            rank1_upper!(S2, wr, xi)
+            if y[i] > 0 && exit[i] == t
+                d += 1
+                C0 += wr
+                sw += wi
+                swη += wi * η[i]
+                axpy!(wr, xi, C1)
+                rank1_upper!(C2, wr, xi)
+                axpy!(wi, xi, sumwx)
+            end
+        end
+        # remove everyone with enter >= t (late entry: not yet at risk at t)
+        while pn <= n && enter[no[pn]] >= t
+            i = no[pn]; pn += 1
+            wr = Float64(wts[i]) * rc[i]
+            load_centered_row!(xi, X, i, μ)
+            S0 -= wr
+            nrisk -= 1
+            axpy!(-wr, xi, S1)
+            rank1_upper!(S2, -wr, xi)
+        end
+        if nrisk == 0   # empty risk set: wipe accumulated round-off
+            S0 = 0.0; fill!(S1, 0.0); fill!(S2, 0.0)
+        end
+        d == 0 && continue
+        LL += swη
+        # Efron: den_l = S0 - ew_l C0, ew_l = (l-1)/d, aw = sw/d. The sum over l of
+        # (S2 - ew C2)/den - (S1 - ew C1)(S1 - ew C1)'/den^2 collapses to five scalars.
+        if efron && d > 1
+            aw = sw / d
+            s1 = 0.0; s2 = 0.0; t0 = 0.0; t1 = 0.0; t2 = 0.0
+            for l = 1:d
+                ew = (l - 1) / d
+                den = S0 - ew * C0
+                LL -= aw * log(den)
+                iv = 1.0 / den
+                iv2 = iv * iv
+                s1 += iv; s2 += ew * iv
+                t0 += iv2; t1 += ew * iv2; t2 += ew * ew * iv2
+            end
+        else  # Breslow (or Efron with a single case)
+            aw = sw
+            LL -= sw * log(S0)
+            s1 = 1.0 / S0; s2 = 0.0; t0 = s1 * s1; t1 = 0.0; t2 = 0.0
+        end
+        for a = 1:p
+            grad[a] += sumwx[a] - aw * (s1 * S1[a] - s2 * C1[a])
+        end
+        for b = 1:p, a = 1:b
+            hess[a, b] -= aw * (s1 * S2[a, b] - s2 * C2[a, b] -
+                           (t0 * S1[a] * S1[b] - t1 * (S1[a] * C1[b] + C1[a] * S1[b]) +
+                            t2 * C1[a] * C1[b]))
+        end
+    end
+    for b = 1:p, a = 1:(b-1)
+        hess[b, a] = hess[a, b]
+    end
+    LL, c
+end
+
+# Baseline hazard: O(n + ne), uses the uncentered risk r = exp(Xβ) (same scale as m.bh)
+function _sweep_basehaz(r, wts, enter, exit, y, eventtimes, idx::SweepIndex, efron::Bool)
+    n = length(r)
+    ne = length(eventtimes)
+    bh = zeros(ne, 6)
+    S0 = 0.0; W0 = 0.0; nrisk = 0
+    eo, no = idx.exit_order, idx.enter_order
+    pe = 1; pn = 1
+    @inbounds for j = ne:-1:1
+        t = eventtimes[j]
+        C0 = 0.0; sw = 0.0; d = 0
+        while pe <= n && exit[eo[pe]] >= t
+            i = eo[pe]; pe += 1
+            wi = Float64(wts[i])
+            S0 += wi * r[i]; W0 += wi; nrisk += 1
+            if y[i] > 0 && exit[i] == t
+                d += 1; C0 += wi * r[i]; sw += wi
+            end
+        end
+        while pn <= n && enter[no[pn]] >= t
+            i = no[pn]; pn += 1
+            wi = Float64(wts[i])
+            S0 -= wi * r[i]; W0 -= wi; nrisk -= 1
+        end
+        if nrisk == 0
+            S0 = 0.0; W0 = 0.0
+        end
+        if efron && d > 1
+            aw = sw / d
+            haz = 0.0
+            for l = 1:d
+                haz += aw / (S0 - (l - 1) / d * C0)
+            end
+        else
+            haz = sw / S0
+        end
+        # same columns as LSurvival: hazard increment, Σw risk set, Σw cases, time, n risk set, n cases
+        bh[j, 1] = haz; bh[j, 2] = W0; bh[j, 3] = sw
+        bh[j, 4] = t;   bh[j, 5] = nrisk; bh[j, 6] = d
+    end
+    bh
+end
+
+# x̄(t_j) at each event time (uncentered scale), O((n + ne) p) time, O(ne p) memory
+function _sweep_xbar(X, r, wts, enter, exit, eventtimes, idx::SweepIndex)
+    n, p = size(X)
+    μ = vec(sum(X, dims = 1)) ./ n
+    ne = length(eventtimes)
+    xbar = zeros(ne, p)
+    S0 = 0.0; S1 = zeros(p); xi = zeros(p); nrisk = 0
+    eo, no = idx.exit_order, idx.enter_order
+    pe = 1; pn = 1
+    @inbounds for j = ne:-1:1
+        t = eventtimes[j]
+        while pe <= n && exit[eo[pe]] >= t
+            i = eo[pe]; pe += 1
+            wr = wts[i] * r[i]
+            load_centered_row!(xi, X, i, μ)
+            S0 += wr; axpy!(wr, xi, S1); nrisk += 1
+        end
+        while pn <= n && enter[no[pn]] >= t
+            i = no[pn]; pn += 1
+            wr = wts[i] * r[i]
+            load_centered_row!(xi, X, i, μ)
+            S0 -= wr; axpy!(-wr, xi, S1); nrisk -= 1
+        end
+        nrisk == 0 && (S0 = 0.0; fill!(S1, 0.0))
+        for k = 1:p
+            xbar[j, k] = S1[k] / S0 + μ[k]
+        end
+    end
+    xbar
+end
+
+#=
+Breslow score residuals without n × ne matrices:
+  U_i = δ_i (x_i - x̄(t_i)) - r_i Σ_{t_j ∈ (enter_i, exit_i]} (x_i - x̄(t_j)) dΛ0(t_j)
+      = δ_i (x_i - x̄(t_i)) - r_i [x_i ΔH_i - ΔG_i],  H = cumsum(dΛ0), G = cumsum(x̄ dΛ0)
+=#
+function _score_resid_breslow(X, r, y, enter, exit, eventtimes, dΛ, xbar)
+    n, p = size(X)
+    H = cumsum(dΛ)
+    G = cumsum(xbar .* dΛ, dims = 1)
+    U = zeros(n, p)
+    @inbounds for i = 1:n
+        jhi = searchsortedlast(eventtimes, exit[i])
+        jlo = searchsortedlast(eventtimes, enter[i])   # times <= enter are excluded
+        jhi <= jlo && continue                          # never at risk at an event time
+        ΔH = H[jhi] - (jlo > 0 ? H[jlo] : 0.0)
+        for k = 1:p
+            ΔG = G[jhi, k] - (jlo > 0 ? G[jlo, k] : 0.0)
+            U[i, k] = -r[i] * (X[i, k] * ΔH - ΔG)
+            y[i] > 0 && (U[i, k] += X[i, k] - xbar[jhi, k])
+        end
+    end
+    U
+end
+
+# cluster sums of rows in O(n p) (replaces findall(id .== i) per id: O(n * nid))
+function _groupsum_rows(M::AbstractMatrix, ids::AbstractVector)
+    g = Dict{eltype(ids),Int}()
+    grp = Vector{Int}(undef, length(ids))
+    for i in eachindex(ids)
+        grp[i] = get!(g, ids[i], length(g) + 1)
+    end
+    D = zeros(length(g), size(M, 2))
+    @inbounds for i in eachindex(ids), k in axes(M, 2)
+        D[grp[i], k] += M[i, k]
+    end
+    D
+end
+
+##########################################################################
+# PHModel-level API (mirrors LSurvival's functions of the same role)
+##########################################################################
+
+"""
+    _update_PHParms_sweep!(m::PHModel, idx::SweepIndex, ws::SweepWork)
+
+Counterpart of `LSurvival._update_PHParms!`: at the current `m.P._B`, fills
+`m.P._LL[1]`, `m.P._grad`, `m.P._hess` and `m.P._r` (= exp(Xβ), uncentered).
+"""
+function _update_PHParms_sweep!(m::PHModel, idx::SweepIndex, ws::SweepWork)
+    P, R = m.P, m.R
+    LL, c = _sweep_lgh!(P._grad, P._hess, P.X, P._B, R.wts, R.enter, R.exit, R.y,
+        R.eventtimes, idx, ws, m.ties == "efron")
+    η = ws.η
+    @inbounds for i in eachindex(η)
+        P._r[i] = exp(η[i] + c)
+    end
+    P._LL[1] = LL
+    P._LL
+end
+
+"""
+    basehaz_sweep!(m::PHModel; idx = SweepIndex(m.R))
+
+Counterpart of `basehaz!`: sets `m.bh` (same 6 columns) in O(n + ne).
+"""
+function basehaz_sweep!(m::PHModel; idx::SweepIndex = SweepIndex(m.R))
+    R = m.R
+    m.bh = _sweep_basehaz(m.P._r, R.wts, R.enter, R.exit, R.y, R.eventtimes, idx,
+        m.ties == "efron")
+end
+
+
+"""
+    coxph_sweep(X, enter, exit, y; ties, id, wts, fitargs...)
+    coxph_sweep(f::FormulaTerm, data; ties, id, wts, contrasts, fitargs...)
+
+Counterparts of `coxph`: build the PHModel exactly as `fit(PHModel, ...)` does,
+then fit with `fit_sweep!`. Returns a regular `PHModel`.
+"""
+function coxph(X::Matrix{<:Real}, enter::Vector{<:Real}, exit::Vector{<:Real},
+    y::Union{Vector{<:Real},BitVector}; ties = "efron",
+    id::Vector{<:AbstractLSurvivalID} = [ID(i) for i in eachindex(y)],
+    wts::Vector{<:Real} = similar(enter, 0), fitargs...)
+    size(X, 1) == size(y, 1) || throw(DimensionMismatch("number of rows in X and y must match"))
+    R = LSurvivalResp(enter, exit, y, wts, id)
+    LSurvival.survcheck(R)
+    m = PHModel(R, PHParms(X), ties)
+    fit!(m; fitargs...)
+end
+
+function coxph(f::FormulaTerm, data; ties = "efron",
+    id::AbstractVector{<:AbstractLSurvivalID} = ID.(Int[]),
+    wts::AbstractVector{<:Real} = Float64[],
+    contrasts::AbstractDict{Symbol} = Dict{Symbol,Any}(), fitargs...)
+    f, (y, X) = LSurvival.modelframe(f, data, contrasts, PHModel)
+    length(id) == 0 && (id = [ID(i) for i in eachindex(y)])
+    R = LSurvivalResp(y, wts, id)
+    LSurvival.survcheck(R)
+    Xm = X isa AbstractMatrix ? X : reshape(X, :, 1)  # avoids the X[:, :] copy
+    m = PHModel(R, PHParms(Xm), f, ties)
+    fit!(m; fitargs...)
+end
+

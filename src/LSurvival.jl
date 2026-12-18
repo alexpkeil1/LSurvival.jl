@@ -93,6 +93,8 @@ export kaplan_meier,        # interface for estimating cumulative risk from non-
     risk_from_coxphmodels,  # interface for estimating cumulative risk from hazard specific Cox models
     cumhaz,
     # deprecated
+    fit_old,
+    coxph_old,                 # interface for Cox model
     coxmodel,            # (deprecated) interface for Cox model
     cox_summary,         # (deprecated) convenience function to summarize Cox model results
     ci_from_coxmodels    # (deprecated) interface for estimating cumulative risk from hazard specific Cox models
