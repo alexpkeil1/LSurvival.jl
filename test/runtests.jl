@@ -1301,7 +1301,7 @@ import StatsBase.cov
     ft2w = coxph(@formula(Surv(enter, exit, status) ~ x), dat1clust, keepx = true)
 
     #TEST: does model-based variance follow expected behavior, regardless of id argument?
-    # nightly builds sometimes fail this at 14th decimal
+    # nightly builds x86 systemts sometimes fail this at 14th decimal
     @test isapprox(stderror(ft), stderror(ft2), atol = 1e-12)
     @test isapprox(stderror(ft2), stderror(ft2w), atol = 1e-12)
 
